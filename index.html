@@ -43,10 +43,8 @@ button.small{padding:6px 10px;font-size:.8rem}
 
 <div class="panel">
 <div style="display:flex;gap:10px;flex-wrap:wrap">
-<button id="btnGaleria" class="secondary">Elegir de la galería</button>
 <button id="btnExplorar" class="secondary">Explorar archivos</button>
 </div>
-<input type="file" id="fileGaleria" multiple accept="image/*" hidden>
 <input type="file" id="fileExplorar" multiple hidden>
 <div style="margin-top:10px">
 <label style="font-size:.85rem;display:flex;align-items:center;gap:6px">
@@ -59,8 +57,8 @@ button.small{padding:6px 10px;font-size:.8rem}
 <button id="btnClean" class="secondary" disabled>Descargar todas (.zip)</button>
 <label style="font-size:.85rem;color:var(--muted);display:flex;align-items:center;gap:6px">Formato:
 <select id="formato" style="padding:6px;border-radius:6px;border:1px solid var(--border);background:var(--panel);color:var(--text)">
+<option value="jpg" selected>JPG</option>
 <option value="png">PNG</option>
-<option value="jpg">JPG</option>
 </select>
 </label>
 </div>
@@ -86,7 +84,10 @@ const TAM_MIN = 2;                 // px: tamaño mínimo de una letra
 const TAM_MAX = 150;               // px: tamaño máximo de una letra
 const MARGEN = 5;                  // px alrededor de cada letra que se revisan
 const PROP_BLANCO = 0.7;           // fracción del entorno que debe ser globo
-const DILATAR = 3;                 // px extra de borrado alrededor de cada letra
+const DILATAR = 4;                 // px extra de borrado alrededor de cada letra
+const RADIO_LIMPIEZA = 8;          // px alrededor de cada letra donde se eliminan restos casi blancos
+const MIN_LETRAS_RENGLON = 3;      // globos abiertos: piezas mínimas alineadas para contar como renglón
+const CALIDAD_JPG = 1.0;           // calidad del JPG de salida (1.0 = 100%)
 const UMBRAL_GLOBO_FRAC = 0.001;   // área mínima de un globo (fracción de la página)
 const UMBRAL_GLOBO_MAX_FRAC = 0.1; // área máxima de un globo (fracción de la página)
 const MIN_LETRAS_GLOBO = 3;        // letras mínimas para que un globo cuente
@@ -139,9 +140,7 @@ setModo('lazo');
 // ===== Carga de archivos =====
 document.getElementById('btnProcess').onclick = procesarTodas;
 document.getElementById('btnClean').onclick = descargarTodas;
-document.getElementById('btnGaleria').onclick = () => document.getElementById('fileGaleria').click();
 document.getElementById('btnExplorar').onclick = () => document.getElementById('fileExplorar').click();
-document.getElementById('fileGaleria').addEventListener('change', e => cargarArchivos(e.target));
 document.getElementById('fileExplorar').addEventListener('change', e => cargarArchivos(e.target));
 
 const EXT_IMAGEN = /\.(jpe?g|png|webp|gif|bmp)$/i;
@@ -272,7 +271,9 @@ function detectar(item) {
   const { labels, stats } = componentes(oscuro, w, h);
   const { labels: labelsBlancos, stats: statsBlancos } = componentes(claro, w, h);
 
-  // 2. Decidir qué zonas claras son globos blancos reales
+  // 2. Clasificar las zonas claras:
+  //    1 = globo cerrado (no toca el borde y tiene tamaño de globo)
+  //    2 = zona abierta (margen de la página o fondo blanco grande, donde puede haber globos abiertos)
   const minGlobo = n * UMBRAL_GLOBO_FRAC, maxGlobo = n * UMBRAL_GLOBO_MAX_FRAC;
   const nb = statsBlancos.length;
   const sumBrillo = new Float64Array(nb), sumColor = new Float64Array(nb);
@@ -283,12 +284,13 @@ function detectar(item) {
     sumBrillo[lb] += 0.299 * r + 0.587 * g + 0.114 * b;
     sumColor[lb] += Math.max(r, g, b) - Math.min(r, g, b);
   }
-  const esGlobo = new Uint8Array(nb);
+  const tipo = new Uint8Array(nb);
   statsBlancos.forEach((s, id) => {
-    const tocaBorde = s.minX === 0 || s.minY === 0 || s.maxX === w - 1 || s.maxY === h - 1;
-    if (tocaBorde || s.count < minGlobo || s.count > maxGlobo) return;
+    if (s.count < minGlobo) return;
     const brillo = sumBrillo[id] / s.count, color = sumColor[id] / s.count;
-    if (brillo >= GLOBO_BRILLO_MIN && color <= GLOBO_COLOR_MAX) esGlobo[id] = 1;
+    if (brillo < GLOBO_BRILLO_MIN || color > GLOBO_COLOR_MAX) return;
+    const tocaBorde = s.minX === 0 || s.minY === 0 || s.maxX === w - 1 || s.maxY === h - 1;
+    tipo[id] = (tocaBorde || s.count > maxGlobo) ? 2 : 1;
   });
 
   // 3. Letras: piezas de tinta rodeadas principalmente por un globo
@@ -304,7 +306,7 @@ function detectar(item) {
       const i = y * w + x;
       if (oscuro[i]) continue;
       const lb = labelsBlancos[i];
-      if (lb >= 0 && esGlobo[lb]) { total++; globo++; gid = lb; continue; }
+      if (lb >= 0 && tipo[lb]) { total++; globo++; gid = lb; continue; }
       if (lb >= 0) {
         // Ignora los huecos interiores de la propia letra (O, D, Q, B...)
         const sb = statsBlancos[lb];
@@ -312,13 +314,16 @@ function detectar(item) {
       }
       total++;
     }
-    if (total > 0 && globo / total >= PROP_BLANCO) candidates.push({ id, x: s.minX, y: s.minY, w: bw, h: bh, globo: gid });
+    if (total > 0 && globo / total >= PROP_BLANCO) candidates.push({ id, x: s.minX, y: s.minY, w: bw, h: bh, globo: gid, abierto: tipo[gid] === 2 });
   }
 
-  // 4. Descartar globos con muy pocas letras y marcar letras aisladas
+  // 4. Globos cerrados: descartar los que tienen muy pocas letras.
+  //    Zonas abiertas: solo cuenta lo que forma renglones de texto.
+  const cerrados = candidates.filter(c => !c.abierto);
   const porGlobo = new Map();
-  candidates.forEach(c => porGlobo.set(c.globo, (porGlobo.get(c.globo) || 0) + 1));
-  const finales = candidates.filter(c => porGlobo.get(c.globo) >= MIN_LETRAS_GLOBO);
+  cerrados.forEach(c => porGlobo.set(c.globo, (porGlobo.get(c.globo) || 0) + 1));
+  const finales = cerrados.filter(c => porGlobo.get(c.globo) >= MIN_LETRAS_GLOBO)
+    .concat(filtrarRenglones(candidates.filter(c => c.abierto)));
   finales.forEach(c => {
     const cx = c.x + c.w / 2, cy = c.y + c.h / 2;
     const radio = Math.max(c.w, c.h) * 3;
@@ -332,6 +337,55 @@ function detectar(item) {
     c.pix = Int32Array.from(pix);
   });
   item.candidates = finales; item.gw = w; item.gh = h; item.procesada = true;
+}
+
+// Une piezas de altura parecida que están en la misma línea y cerca una de otra.
+// Se quedan los renglones con al menos MIN_LETRAS_RENGLON piezas, más los signos pequeños
+// (puntos, comas, acentos) y las palabras cortas que quedan pegados a un renglón aceptado.
+function filtrarRenglones(cs) {
+  const n = cs.length;
+  if (!n) return [];
+  const padre = cs.map((_, i) => i);
+  const raiz = i => { while (padre[i] !== i) { padre[i] = padre[padre[i]]; i = padre[i]; } return i; };
+  const orden = cs.map((_, i) => i).sort((a, b) => cs[a].y - cs[b].y);
+  for (let a = 0; a < n; a++) {
+    const A = cs[orden[a]];
+    for (let b = a + 1; b < n; b++) {
+      const B = cs[orden[b]];
+      if (B.y > A.y + A.h) break;
+      const hMin = Math.min(A.h, B.h), hMax = Math.max(A.h, B.h);
+      const solape = Math.min(A.y + A.h, B.y + B.h) - Math.max(A.y, B.y);
+      if (solape < 0.5 * hMin || hMax > 2.5 * hMin) continue;
+      const hueco = Math.max(A.x, B.x) - Math.min(A.x + A.w, B.x + B.w);
+      if (hueco > hMax * 1.5) continue;
+      padre[raiz(orden[a])] = raiz(orden[b]);
+    }
+  }
+  // Una pieza ancha de altura de letra suele ser una palabra con letras pegadas: cuenta como varias letras
+  const peso = c => (c.h >= 8 && c.w / c.h <= 8) ? Math.max(1, Math.round(c.w / (0.8 * c.h))) : 1;
+  const grupos = new Map();
+  cs.forEach((c, i) => { const r = raiz(i); if (!grupos.has(r)) grupos.set(r, []); grupos.get(r).push(i); });
+  const aceptado = new Uint8Array(n);
+  grupos.forEach(idx => {
+    const total = idx.reduce((s, i) => s + peso(cs[i]), 0);
+    if (total >= MIN_LETRAS_RENGLON) idx.forEach(i => { aceptado[i] = 1; });
+  });
+  // Agregar lo que toca el entorno de una pieza aceptada (signos, acentos, renglones cortos),
+  // repitiendo hasta que ya no se agregue nada
+  let cambio = true;
+  while (cambio) {
+    cambio = false;
+    const aceptados = cs.filter((_, i) => aceptado[i]);
+    cs.forEach((c, i) => {
+      if (aceptado[i]) return;
+      const toca = aceptados.some(a => {
+        const mx = a.h, my = a.h * 0.8;
+        return c.x < a.x + a.w + mx && c.x + c.w > a.x - mx && c.y < a.y + a.h + my && c.y + c.h > a.y - my;
+      });
+      if (toca) { aceptado[i] = 1; cambio = true; }
+    });
+  }
+  return cs.filter((_, i) => aceptado[i]);
 }
 
 // ===== Tarjetas de revisión =====
@@ -692,15 +746,28 @@ function limpiarCanvas(item) {
     }
     for (const i of pix) cur[i] = k;
   };
-  item.candidates.forEach(c => { if (!item.off.has(c.id)) marcar(c.pix, c.color); });
-  (item.manuales || []).forEach(m => marcar(m.pix, m.color));
+  // Zonas donde después se buscan restos: alrededor de cada letra borrada y dentro de cada selección manual
+  const zonas = [];
+  const claveDe = color => color ? indices.get(color.join(',')) : 1;
+  item.candidates.forEach(c => {
+    if (item.off.has(c.id)) return;
+    marcar(c.pix, c.color);
+    zonas.push({ x0: c.x - RADIO_LIMPIEZA, y0: c.y - RADIO_LIMPIEZA, x1: c.x + c.w + RADIO_LIMPIEZA, y1: c.y + c.h + RADIO_LIMPIEZA, k: claveDe(c.color), color: c.color, manual: false });
+  });
+  (item.manuales || []).forEach(m => {
+    marcar(m.pix, m.color);
+    zonas.push({ x0: m.x, y0: m.y, x1: m.x + m.w, y1: m.y + m.h, k: claveDe(m.color), color: m.color, manual: true });
+  });
 
+  // Ampliar el borrado (vecindad cuadrada: cubre también las esquinas de las letras)
   for (let it = 0; it < DILATAR; it++) {
     const next = cur.slice();
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
       const i = y * w + x;
       if (cur[i]) continue;
-      const v = (x > 0 && cur[i - 1]) || (x < w - 1 && cur[i + 1]) || (y > 0 && cur[i - w]) || (y < h - 1 && cur[i + w]);
+      const izq = x > 0, der = x < w - 1, arr = y > 0, aba = y < h - 1;
+      const v = (izq && cur[i - 1]) || (der && cur[i + 1]) || (arr && cur[i - w]) || (aba && cur[i + w]) ||
+        (izq && arr && cur[i - w - 1]) || (der && arr && cur[i - w + 1]) || (izq && aba && cur[i + w - 1]) || (der && aba && cur[i + w + 1]);
       if (v) next[i] = v;
     }
     cur = next;
@@ -711,6 +778,28 @@ function limpiarCanvas(item) {
   outCtx.drawImage(item.canvas, 0, 0);
   const imgData = outCtx.getImageData(0, 0, w, h);
   const d = imgData.data;
+
+  // Eliminar restos: en cada zona, lo que ya se parece al fondo pasa a ser exactamente el fondo.
+  // Globo blanco: casi blanco y sin color. Globo de color o selección manual: parecido a su color.
+  zonas.forEach(z => {
+    const x0 = Math.max(0, Math.floor(z.x0)), y0 = Math.max(0, Math.floor(z.y0));
+    const x1 = Math.min(w, Math.ceil(z.x1)), y1 = Math.min(h, Math.ceil(z.y1));
+    for (let y = y0; y < y1; y++) for (let x = x0; x < x1; x++) {
+      const i = y * w + x;
+      if (cur[i]) continue;
+      const r = d[i * 4], g = d[i * 4 + 1], b = d[i * 4 + 2];
+      let parecido;
+      if (!z.color) {
+        parecido = 0.299 * r + 0.587 * g + 0.114 * b >= UMBRAL_BLANCO && Math.max(r, g, b) - Math.min(r, g, b) <= 30;
+      } else if (z.manual) {
+        parecido = Math.abs(r - z.color[0]) + Math.abs(g - z.color[1]) + Math.abs(b - z.color[2]) <= CONTRASTE_MANUAL;
+      } else {
+        parecido = Math.abs(r - z.color[0]) <= TOL_GLOBO_COLOR && Math.abs(g - z.color[1]) <= TOL_GLOBO_COLOR && Math.abs(b - z.color[2]) <= TOL_GLOBO_COLOR;
+      }
+      if (parecido) cur[i] = z.k;
+    }
+  });
+
   for (let i = 0; i < n; i++) {
     const k = cur[i];
     if (!k) continue;
@@ -723,7 +812,7 @@ function limpiarCanvas(item) {
 
 function formatoActual() {
   const f = document.getElementById('formato').value;
-  return f === 'jpg' ? { ext: 'jpg', mime: 'image/jpeg', calidad: 0.92 } : { ext: 'png', mime: 'image/png', calidad: undefined };
+  return f === 'jpg' ? { ext: 'jpg', mime: 'image/jpeg', calidad: CALIDAD_JPG } : { ext: 'png', mime: 'image/png', calidad: undefined };
 }
 
 function nombreSalida(item, ext) { return item.file.name.replace(/\.[^.]+$/, '') + '_limpia.' + ext; }
