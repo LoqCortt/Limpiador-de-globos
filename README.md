@@ -20,3 +20,5 @@ Todo se procesa en tu propio navegador: las imágenes no se suben a ningún serv
 - La detección automática funciona con globos blancos y letras oscuras.
 - Los globos negros con contorno negro y los globos con degradado pueden necesitar "Borrar a mano".
 - La primera vez necesita conexión a internet para cargar la librería que arma el .zip.
+
+
